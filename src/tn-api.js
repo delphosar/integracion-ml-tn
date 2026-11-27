@@ -111,4 +111,13 @@ async function deleteProduct(tnProductId) {
   );
 }
 
-module.exports = { createProduct, updateProduct, getProduct, deleteProduct, getOrder, updateVariant, getProductBySku, createMetafield, getCategories, createCategory, updateProductCategories };
+async function addVariant(tnProductId, variantPayload) {
+  const { data } = await axios.post(
+    `${BASE_URL}/${storeId()}/products/${tnProductId}/variants`,
+    variantPayload,
+    { headers: getHeaders() }
+  );
+  return data;
+}
+
+module.exports = { createProduct, updateProduct, getProduct, deleteProduct, getOrder, updateVariant, addVariant, getProductBySku, createMetafield, getCategories, createCategory, updateProductCategories };

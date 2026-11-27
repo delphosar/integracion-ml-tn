@@ -160,6 +160,17 @@ function runMigrations() {
       processed_at TEXT
     )`,
     `ALTER TABLE tn_products ADD COLUMN ecom_link_pending INTEGER DEFAULT 0`,
+    // M1 — campo de agrupación por color en items ML
+    `ALTER TABLE ml_items ADD COLUMN catalog_product_id TEXT`,
+    // M2 — tabla de grupos de catálogo (varios MLAs → 1 TN product)
+    `CREATE TABLE IF NOT EXISTS ml_catalog_groups (
+      catalog_product_id TEXT NOT NULL,
+      ml_item_id         TEXT NOT NULL,
+      color_label        TEXT,
+      PRIMARY KEY (catalog_product_id, ml_item_id)
+    )`,
+    // M3 — columna en tn_products para enlazar con grupo
+    `ALTER TABLE tn_products ADD COLUMN catalog_product_id TEXT`,
   ];
   for (const sql of migrations) {
     try { db.run(sql); } catch (_) { /* ya existe, ignorar */ }
@@ -330,8 +341,9 @@ function upsertItem(item) {
       id, title, category_id, price, original_price, currency_id,
       available_quantity, sold_quantity, condition, listing_type_id,
       status, permalink, thumbnail, secure_thumbnail, seller_id, site_id,
-      buying_mode, warranty, date_created, last_updated, description, raw_json, synced_at
-    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, datetime('now'))
+      buying_mode, warranty, date_created, last_updated, description, raw_json,
+      catalog_product_id, synced_at
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, datetime('now'))
     ON CONFLICT(id) DO UPDATE SET
       title = excluded.title,
       price = excluded.price,
@@ -342,6 +354,7 @@ function upsertItem(item) {
       last_updated = excluded.last_updated,
       description = excluded.description,
       raw_json = excluded.raw_json,
+      catalog_product_id = excluded.catalog_product_id,
       synced_at = datetime('now')
   `, [
     n(item.id), n(item.title), n(item.category_id), n(item.price),
@@ -353,6 +366,7 @@ function upsertItem(item) {
     n(item.warranty), n(item.date_created), n(item.last_updated),
     n(item._description),
     JSON.stringify(item),
+    n(item.catalog_product_id),
   ]);
 
   // --- Imágenes ---
@@ -436,23 +450,25 @@ function getErpMapping(mlItemId) {
 }
 
 // Guarda un nuevo producto TN creado por el nuevo flujo (con link pendiente en EcomExperts)
-function saveTnProductPending(mlItemId, tnProductId) {
+// catalogProductId (opcional): ID de grupo MLAU si el item pertenece a un grupo de colores
+function saveTnProductPending(mlItemId, tnProductId, catalogProductId = null) {
   db.run(
-    `INSERT INTO tn_products (ml_item_id, tn_product_id, uploaded_at, ecom_link_pending)
-     VALUES (?, ?, datetime('now'), 1)
+    `INSERT INTO tn_products (ml_item_id, tn_product_id, uploaded_at, ecom_link_pending, catalog_product_id)
+     VALUES (?, ?, datetime('now'), 1, ?)
      ON CONFLICT(ml_item_id) DO UPDATE SET
-       tn_product_id     = excluded.tn_product_id,
-       uploaded_at       = excluded.uploaded_at,
-       last_synced_at    = NULL,
-       ecom_link_pending = 1`,
-    [mlItemId, tnProductId]
+       tn_product_id      = excluded.tn_product_id,
+       uploaded_at        = excluded.uploaded_at,
+       last_synced_at     = NULL,
+       ecom_link_pending  = 1,
+       catalog_product_id = excluded.catalog_product_id`,
+    [mlItemId, tnProductId, n(catalogProductId)]
   );
   saveToFile();
 }
 
 // Retorna todos los items con ecom_link_pending = 1
 function getPendingEcomLinks() {
-  return rawQuery(`SELECT ml_item_id, tn_product_id FROM tn_products WHERE ecom_link_pending = 1`);
+  return rawQuery(`SELECT ml_item_id, tn_product_id, catalog_product_id FROM tn_products WHERE ecom_link_pending = 1`);
 }
 
 // Marca un item como linkeado en EcomExperts (ecom_link_pending = 0)
@@ -493,6 +509,41 @@ function rawQuery(sql, params = []) {
   return values.map(row => Object.fromEntries(columns.map((c, i) => [c, row[i]])));
 }
 
+// --- Funciones de agrupación MLAU (múltiples MLAs → 1 producto TN con variantes de color) ---
+
+// Guarda un miembro de un grupo de catálogo (un MLA con su color)
+function saveCatalogGroupMember(catalogProductId, mlItemId, colorLabel) {
+  db.run(
+    `INSERT INTO ml_catalog_groups (catalog_product_id, ml_item_id, color_label)
+     VALUES (?, ?, ?)
+     ON CONFLICT(catalog_product_id, ml_item_id) DO UPDATE SET color_label = excluded.color_label`,
+    [n(catalogProductId), n(mlItemId), n(colorLabel)]
+  );
+}
+
+// Retorna todos los miembros de un grupo de catálogo
+// → [{ ml_item_id, color_label }]
+function getCatalogGroupMembers(catalogProductId) {
+  return rawQuery(
+    `SELECT ml_item_id, color_label FROM ml_catalog_groups WHERE catalog_product_id = ?`,
+    [catalogProductId]
+  );
+}
+
+// Retorna el tn_product_id del TN product ya creado para este grupo, o null si no existe
+function getTnProductByCatalogGroup(catalogProductId) {
+  const result = db.exec(
+    `SELECT tp.tn_product_id
+     FROM tn_products tp
+     JOIN ml_catalog_groups g ON g.ml_item_id = tp.ml_item_id
+     WHERE g.catalog_product_id = ?
+     LIMIT 1`,
+    [catalogProductId]
+  );
+  if (!result[0]?.values?.length) return null;
+  return result[0].values[0][0];
+}
+
 module.exports = {
   getDb, upsertItem, saveToFile, startSyncLog, finishSyncLog, getStats,
   getErpMapping, saveTnProduct, getTnProduct, saveTnProductPending, getPendingEcomLinks, markEcomLinked,
@@ -503,4 +554,5 @@ module.exports = {
   saveEcomSession, getEcomSession,
   logTnOrder,
   rawQuery,
+  saveCatalogGroupMember, getCatalogGroupMembers, getTnProductByCatalogGroup,
 };

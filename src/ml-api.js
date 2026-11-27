@@ -139,4 +139,25 @@ async function getItemPromotions(itemId, token) {
   }
 }
 
-module.exports = { getAllItemIds, getItemDetail, getItemDescription, fetchAllItems, fetchItemsBatch, getItemPromotions };
+// Busca todos los MLA IDs que pertenecen al mismo grupo de catálogo
+// Endpoint: GET /users/{userId}/items/search?catalog_product_id={id}
+// Fallback: busca en ml_items local si el endpoint falla
+async function getCatalogGroupSiblings(catalogProductId, userId) {
+  try {
+    const { data } = await axios.get(
+      `${BASE_URL}/users/${userId}/items/search`,
+      { headers: getHeaders(), params: { catalog_product_id: catalogProductId } }
+    );
+    const results = data.results ?? [];
+    return results; // array de MLA IDs
+  } catch (err) {
+    const status = err.response?.status;
+    console.warn(`[getCatalogGroupSiblings] endpoint falló (HTTP ${status ?? err.message}) — usando fallback DB`);
+    // Fallback: buscar en ml_items local por catalog_product_id
+    const { rawQuery } = require('./db');
+    const rows = rawQuery(`SELECT id FROM ml_items WHERE catalog_product_id = ?`, [catalogProductId]);
+    return rows.map(r => r.id);
+  }
+}
+
+module.exports = { getAllItemIds, getItemDetail, getItemDescription, fetchAllItems, fetchItemsBatch, getItemPromotions, getCatalogGroupSiblings };

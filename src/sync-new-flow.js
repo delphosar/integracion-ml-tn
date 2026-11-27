@@ -26,10 +26,11 @@ require('dotenv').config({ path: require('path').join(__dirname, '..', '.env') }
 const {
   getDb, upsertItem, saveToFile, rawQuery,
   saveTnProductPending, getPendingEcomLinks, markEcomLinked,
+  saveCatalogGroupMember, getTnProductByCatalogGroup, getTnProduct,
 } = require('./db');
 const { getValidToken }        = require('./ml-auth');
-const { getAllItemIds, getItemDetail, getItemDescription, getItemPromotions } = require('./ml-api');
-const { mapMlItemToTn }        = require('./ml-to-tn-mapper');
+const { getAllItemIds, getItemDetail, getItemDescription, getItemPromotions, getCatalogGroupSiblings } = require('./ml-api');
+const { mapMlItemToTn, mapMlGroupToTn, extractColorLabel } = require('./ml-to-tn-mapper');
 const tnApi                    = require('./tn-api');
 const { getListingByTnProduct, getMlListingProducts, linkListingToErp, assignAndApplyStockRule } = require('./ecom-api');
 
@@ -54,6 +55,26 @@ async function applyActivePromo(item) {
     item.price = activePromo.price;
     console.log(`    [PROMO:${activePromo.type}] price=${item.price} original=${item.original_price}`);
   }
+}
+
+// Helper de precios para variante individual (mismo mapeo que ml-to-tn-mapper)
+function buildPricesHelper(sellingPrice, originalPrice) {
+  if (originalPrice && originalPrice > sellingPrice) {
+    return {
+      price:             String(originalPrice),
+      promotional_price: String(sellingPrice),
+    };
+  }
+  return { price: String(sellingPrice ?? 0) };
+}
+
+// Resuelve si un item pertenece a un grupo MLAU y si el TN product ya existe
+// Retorna { isGrouped, catalogProductId, existingTnId }
+function resolveGrouping(item) {
+  const catalogProductId = item.catalog_product_id ?? null;
+  if (!catalogProductId) return { isGrouped: false, catalogProductId: null, existingTnId: null };
+  const existingTnId = getTnProductByCatalogGroup(catalogProductId);
+  return { isGrouped: true, catalogProductId, existingTnId };
 }
 
 // ---------------------------------------------------------------------------
@@ -129,6 +150,13 @@ async function phaseA_DetectAndCreate() {
 
   for (const mlId of toProcess) {
     try {
+      // Skip si ya está en tn_products (ej: procesado como hermano de grupo en esta misma corrida)
+      if (getTnProduct(mlId)) {
+        console.log(`  [SKIP] ${mlId} ya en tn_products (hermano de grupo)`);
+        stats.skipped++;
+        continue;
+      }
+
       // Fetch completo del item
       const item = await getItemDetail(mlId);
       await sleep(DELAY_MS);
@@ -152,21 +180,52 @@ async function phaseA_DetectAndCreate() {
       }
 
       const varCount = item.variations?.length ?? 0;
-      console.log(`  [NUEVO] ${mlId} "${item.title.slice(0, 60)}" (${varCount} variaciones)`);
+      const grouping  = resolveGrouping(item);
+      console.log(`  [NUEVO] ${mlId} "${item.title.slice(0, 60)}" (${varCount} var${grouping.isGrouped ? ` | grupo:${grouping.catalogProductId}` : ''})`);
 
-      await applyActivePromo(item);
-      const tnPayload = mapMlItemToTn(item);
+      if (!grouping.isGrouped) {
+        // ── Flujo simple: 1 MLA → 1 TN product ──────────────────────────────
+        await applyActivePromo(item);
+        const tnPayload = mapMlItemToTn(item);
+        if (!DRY_RUN) {
+          const tnProduct = await tnApi.createProduct(tnPayload);
+          await sleep(TN_DELAY_MS);
+          saveTnProductPending(mlId, String(tnProduct.id));
+          console.log(`    → TN:${tnProduct.id} creado (ecom_link_pending=1)`);
+        } else {
+          console.log(`    → [DRY-RUN] crearía en TN`);
+        }
+        stats.created++;
 
-      if (!DRY_RUN) {
-        const tnProduct = await tnApi.createProduct(tnPayload);
-        await sleep(TN_DELAY_MS);
-        saveTnProductPending(mlId, String(tnProduct.id));
-        console.log(`    → TN:${tnProduct.id} creado (ecom_link_pending=1)`);
+      } else if (grouping.existingTnId) {
+        // ── Hermano tardío: nuevo color → agregar variante al TN existente ──
+        console.log(`  [GROUPED-LATE] ${mlId} → hermano tardío del grupo TN:${grouping.existingTnId}`);
+        await applyActivePromo(item);
+        const colorLabel = extractColorLabel(item);
+        const variantPayload = {
+          ...buildPricesHelper(item.price, item.original_price),
+          stock:                item.available_quantity ?? 0,
+          sku:                  item.id,
+          values:               [{ es: colorLabel }],
+          inventory_management: 'default',
+        };
+        if (!DRY_RUN) {
+          await tnApi.addVariant(grouping.existingTnId, variantPayload);
+          await sleep(TN_DELAY_MS);
+          saveTnProductPending(mlId, grouping.existingTnId, grouping.catalogProductId);
+          saveCatalogGroupMember(grouping.catalogProductId, mlId, colorLabel);
+          saveToFile();
+          console.log(`    → Variante "${colorLabel}" agregada a TN:${grouping.existingTnId}`);
+        } else {
+          console.log(`    → [DRY-RUN] agregaría variante "${colorLabel}" a TN:${grouping.existingTnId}`);
+        }
+        stats.created++;
+
       } else {
-        console.log(`    → [DRY-RUN] crearía en TN`);
+        // ── Primer hermano del grupo: crear TN product con todos los colores ─
+        await processGroupedItem(mlId, item, grouping.catalogProductId, stats);
       }
 
-      stats.created++;
     } catch (err) {
       const detail = err.response?.data ? JSON.stringify(err.response.data) : err.message;
       console.error(`  [ERROR] ${mlId}: ${detail.slice(0, 250)}`);
@@ -200,13 +259,9 @@ async function phaseA2_RecheckExisting() {
 
   // Siempre fetchear descripción desde ML API (nunca usar cache) para detectar
   // cuando el cliente agrega "ref:sync" a una publi existente.
-  // Se aplica LIMIT para no saturar la API en cada run.
-  const toProcess = candidates.slice(0, LIMIT);
-  if (candidates.length > LIMIT) {
-    console.log(`  Chequeando primeros ${LIMIT} de ${candidates.length} (aumentar --limit para más)`);
-  }
-
-  for (const row of toProcess) {
+  // Se revisan TODOS los candidatos (sin LIMIT) porque el propósito es detectar
+  // cambios en descripción — con LIMIT siempre revisaría los mismos N primeros.
+  for (const row of candidates) {
     try {
       const desc = await getItemDescription(row.id);
       await sleep(DELAY_MS);
@@ -222,7 +277,7 @@ async function phaseA2_RecheckExisting() {
         stats.skipped++;
         continue;
       }
-      await createInTn(row.id, stats);
+      await createInTn(row.id, stats, desc);
       await sleep(TN_DELAY_MS);
     } catch (err) {
       const detail = err.response?.data ? JSON.stringify(err.response.data) : err.message;
@@ -235,29 +290,187 @@ async function phaseA2_RecheckExisting() {
   return stats;
 }
 
-async function createInTn(mlId, stats) {
+// knownDesc: descripción ya confirmada (con ref:sync) desde Phase A2 — evita re-fetch
+async function createInTn(mlId, stats, knownDesc = null) {
   try {
-    // Necesitamos el item completo para el mapper
+    // Skip si ya está en tn_products (procesado como hermano de grupo)
+    if (getTnProduct(mlId)) {
+      console.log(`  [SKIP A2] ${mlId} ya en tn_products`);
+      stats.skipped++;
+      return;
+    }
+
     const item = await getItemDetail(mlId);
     await sleep(DELAY_MS);
+    // Usar descripción conocida si está disponible, sino la del item
+    item.description = knownDesc ?? item.description ?? '';
+    item._description = item.description;
 
     const varCount = item.variations?.length ?? 0;
-    console.log(`  [A2-NUEVO] ${mlId} "${item.title.slice(0, 60)}" (${varCount} variaciones)`);
+    const grouping  = resolveGrouping(item);
+    console.log(`  [A2-NUEVO] ${mlId} "${item.title.slice(0, 60)}" (${varCount} var${grouping.isGrouped ? ` | grupo:${grouping.catalogProductId}` : ''})`);
 
-    await applyActivePromo(item);
-    const tnPayload = mapMlItemToTn(item);
+    if (!grouping.isGrouped) {
+      // Flujo simple
+      await applyActivePromo(item);
+      const tnPayload = mapMlItemToTn(item);
+      if (!DRY_RUN) {
+        const tnProduct = await tnApi.createProduct(tnPayload);
+        saveTnProductPending(mlId, String(tnProduct.id));
+        console.log(`    → TN:${tnProduct.id} creado (ecom_link_pending=1)`);
+      } else {
+        console.log(`    → [DRY-RUN] crearía en TN`);
+      }
+      stats.created++;
 
-    if (!DRY_RUN) {
-      const tnProduct = await tnApi.createProduct(tnPayload);
-      saveTnProductPending(mlId, String(tnProduct.id));
-      console.log(`    → TN:${tnProduct.id} creado (ecom_link_pending=1)`);
+    } else if (grouping.existingTnId) {
+      // Hermano tardío
+      console.log(`  [GROUPED-LATE] ${mlId} → hermano tardío del grupo TN:${grouping.existingTnId}`);
+      await applyActivePromo(item);
+      const colorLabel = extractColorLabel(item);
+      const variantPayload = {
+        ...buildPricesHelper(item.price, item.original_price),
+        stock:                item.available_quantity ?? 0,
+        sku:                  item.id,
+        values:               [{ es: colorLabel }],
+        inventory_management: 'default',
+      };
+      if (!DRY_RUN) {
+        await tnApi.addVariant(grouping.existingTnId, variantPayload);
+        saveTnProductPending(mlId, grouping.existingTnId, grouping.catalogProductId);
+        saveCatalogGroupMember(grouping.catalogProductId, mlId, colorLabel);
+        saveToFile();
+        console.log(`    → Variante "${colorLabel}" agregada a TN:${grouping.existingTnId}`);
+      } else {
+        console.log(`    → [DRY-RUN] agregaría variante "${colorLabel}" a TN:${grouping.existingTnId}`);
+      }
+      stats.created++;
+
     } else {
-      console.log(`    → [DRY-RUN] crearía en TN`);
+      // Primer hermano del grupo
+      await processGroupedItem(mlId, item, grouping.catalogProductId, stats);
     }
-    stats.created++;
   } catch (err) {
     const detail = err.response?.data ? JSON.stringify(err.response.data) : err.message;
     console.error(`  [ERROR A2] ${mlId}: ${detail.slice(0, 250)}`);
+    stats.errors++;
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Helpers de agrupación MLAU
+// ---------------------------------------------------------------------------
+
+/**
+ * Procesa el primer hermano de un grupo MLAU: busca todos los hermanos activos
+ * con ref:sync, construye un TN product con múltiples variantes de color y los
+ * guarda todos apuntando al mismo tn_product_id.
+ */
+async function processGroupedItem(mlId, currentItem, catalogProductId, stats) {
+  try {
+    console.log(`  [GROUPED-NEW] ${mlId} — buscando hermanos del grupo ${catalogProductId}...`);
+
+    // 1. Obtener todos los IDs del grupo
+    let siblingIds = await getCatalogGroupSiblings(catalogProductId, process.env.ML_USER_ID);
+    await sleep(DELAY_MS);
+
+    // Garantizar que el item actual esté en la lista
+    if (!siblingIds.includes(mlId)) siblingIds.push(mlId);
+    console.log(`    Hermanos encontrados: [${siblingIds.join(', ')}]`);
+
+    // 2. Fetch completo de cada hermano, filtrar activos + ref:sync
+    const siblingItems = [];
+    const colorLabels  = new Map();
+
+    for (const sibId of siblingIds) {
+      try {
+        const isCurrent = sibId === mlId;
+        const sibItem   = isCurrent ? currentItem : await getItemDetail(sibId);
+        if (!isCurrent) await sleep(DELAY_MS);
+
+        // Descripción: solo fetchear para los hermanos (el currentItem ya la tiene)
+        if (!isCurrent) {
+          sibItem._description = await getItemDescription(sibId);
+          sibItem.description  = sibItem._description ?? '';
+          await sleep(DELAY_MS);
+        }
+
+        // Siempre guardar en DB aunque no pase los filtros
+        upsertItem(sibItem);
+
+        if (sibItem.status !== 'active') {
+          console.log(`    [SKIP-SIB] ${sibId} status=${sibItem.status}`);
+          continue;
+        }
+
+        // El item actual ya confirmó ref:sync antes de llegar aquí
+        if (!isCurrent && !sibItem.description?.includes('ref:sync')) {
+          console.log(`    [SKIP-SIB] ${sibId} sin ref:sync`);
+          continue;
+        }
+
+        await applyActivePromo(sibItem);
+        const colorLabel = extractColorLabel(sibItem);
+        colorLabels.set(sibId, colorLabel);
+        siblingItems.push(sibItem);
+        console.log(`    [SIB-OK] ${sibId} "${sibItem.title.slice(0, 50)}" → color="${colorLabel}"`);
+      } catch (err) {
+        console.warn(`    [WARN-SIB] Error fetcheando ${sibId}: ${err.message}`);
+      }
+    }
+
+    if (siblingItems.length === 0) {
+      console.warn(`    [WARN] Ningún hermano activo con ref:sync encontrado`);
+      stats.skipped++;
+      return;
+    }
+
+    // 3. Intentar mapear como grupo
+    const tnPayload = mapMlGroupToTn(siblingItems, colorLabels);
+
+    if (!tnPayload) {
+      // Algún hermano tiene variations → caer al flujo simple solo para el item actual
+      console.log(`    Fallback simple: creando ${mlId} como producto individual`);
+      await applyActivePromo(currentItem);
+      const simplePayload = mapMlItemToTn(currentItem);
+      if (!DRY_RUN) {
+        const tnProd = await tnApi.createProduct(simplePayload);
+        await sleep(TN_DELAY_MS);
+        saveTnProductPending(mlId, String(tnProd.id));
+        saveToFile();
+        console.log(`    → TN:${tnProd.id} creado (simple, ecom_link_pending=1)`);
+      } else {
+        console.log(`    → [DRY-RUN] crearía TN (simple)`);
+      }
+      stats.created++;
+      return;
+    }
+
+    const coloresList = [...colorLabels.values()].join(', ');
+    console.log(`    Creando grupo en TN: ${siblingItems.length} variantes → [${coloresList}]`);
+
+    // 4. Crear el producto agrupado en TN
+    if (!DRY_RUN) {
+      const tnProduct   = await tnApi.createProduct(tnPayload);
+      await sleep(TN_DELAY_MS);
+      const tnProductId = String(tnProduct.id);
+
+      // 5. Guardar TODOS los hermanos apuntando al mismo TN product
+      for (const sibItem of siblingItems) {
+        saveTnProductPending(sibItem.id, tnProductId, catalogProductId);
+        saveCatalogGroupMember(catalogProductId, sibItem.id, colorLabels.get(sibItem.id));
+      }
+      saveToFile();
+
+      console.log(`    → TN:${tnProductId} creado con ${siblingItems.length} variantes de color`);
+    } else {
+      console.log(`    → [DRY-RUN] crearía TN agrupado con ${siblingItems.length} variantes`);
+    }
+
+    stats.created++;
+  } catch (err) {
+    const detail = err.response?.data ? JSON.stringify(err.response.data) : err.message;
+    console.error(`  [ERROR-GRUPO] ${mlId}: ${detail.slice(0, 250)}`);
     stats.errors++;
   }
 }
@@ -273,8 +486,14 @@ async function phaseB_LinkPendingEcom() {
   console.log(`  ${pending.length} items con link pendiente`);
   if (pending.length === 0) return stats;
 
-  for (const { ml_item_id, tn_product_id } of pending) {
+  for (const { ml_item_id, tn_product_id, catalog_product_id } of pending) {
     try {
+      // Items agrupados (MLAU) → link a EcomExperts se hace manualmente
+      if (catalog_product_id) {
+        console.log(`  [GROUPED-SKIP-PHASE-B] ${ml_item_id} → TN:${tn_product_id} (grupo ${catalog_product_id}) — link manual`);
+        continue;
+      }
+
       await sleep(DELAY_MS);
 
       // ¿EcomExperts ya descubrió este producto TN?
